@@ -8,6 +8,9 @@
      { "server": "http://192.168.1.10:8080", "token": "xxxx" }
   or from -Server / -Token parameters.
   Use -OutFile to only write the JSON locally (no server needed).
+  Use -ComputerName to collect from ANOTHER Windows machine over WMI (DCOM, then WinRM)
+  without installing anything there. Credentials: -Credential, or the environment
+  variables NETINV_REMOTE_USER / NETINV_REMOTE_PASS (used by the server's web scan).
   Works on Windows PowerShell 5.1 (Windows 7 SP1+/Server 2008 R2+) and PowerShell 7.
 #>
 [CmdletBinding()]
@@ -15,11 +18,13 @@ param(
     [string]$Server,
     [string]$Token,
     [string]$OutFile,
+    [string]$ComputerName,
+    [System.Management.Automation.PSCredential]$Credential,
     [string]$ConfigPath = "$env:ProgramData\NetInventory\config.json"
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
-$AgentVersion = '1.0.0'
+$AgentVersion = '1.1.0'
 $LogFile = "$env:ProgramData\NetInventory\agent.log"
 
 function Write-Log([string]$msg) {
@@ -35,6 +40,7 @@ function Write-Log([string]$msg) {
 function Get-Cim([string]$Class, [string]$Namespace = 'root\cimv2', [string]$Filter) {
     $p = @{ ClassName = $Class; Namespace = $Namespace; ErrorAction = 'SilentlyContinue' }
     if ($Filter) { $p.Filter = $Filter }
+    if ($script:CimSession) { return @(Get-CimInstance @p -CimSession $script:CimSession) }
     if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) { return @(Get-CimInstance @p) }
     $w = @{ Class = $Class; Namespace = $Namespace; ErrorAction = 'SilentlyContinue' }
     if ($Filter) { $w.Filter = $Filter }
@@ -58,19 +64,71 @@ function Clean([object]$s) {
 
 function GB($bytes) { if ($bytes) { [math]::Round([double]$bytes / 1GB, 1) } else { $null } }
 
+# ---------------------------------------------------- remote (agentless) ---
+$Remote = [bool]$ComputerName
+$script:CimSession = $null
+if ($Remote) {
+    $cred = $Credential
+    if (-not $cred -and $env:NETINV_REMOTE_USER) {
+        $sec = ConvertTo-SecureString $env:NETINV_REMOTE_PASS -AsPlainText -Force
+        $cred = New-Object Management.Automation.PSCredential($env:NETINV_REMOTE_USER, $sec)
+    }
+    $errs = @()
+    foreach ($proto in 'Dcom', 'Wsman') {
+        try {
+            $sp = @{ ComputerName = $ComputerName; SessionOption = (New-CimSessionOption -Protocol $proto)
+                     OperationTimeoutSec = 60; ErrorAction = 'Stop' }
+            if ($cred) { $sp.Credential = $cred }
+            $script:CimSession = New-CimSession @sp
+            $null = Get-CimInstance -CimSession $script:CimSession -ClassName Win32_OperatingSystem -ErrorAction Stop
+            break
+        } catch {
+            $errs += "${proto}: $($_.Exception.Message.Trim())"
+            if ($script:CimSession) { Remove-CimSession $script:CimSession; $script:CimSession = $null }
+        }
+    }
+    if (-not $script:CimSession) {
+        Write-Output ("ERROR: connect $ComputerName failed - " + ($errs -join ' | '))
+        exit 3
+    }
+}
+
+$HKLM = [uint32]2147483650
+$HKU = [uint32]2147483651
+function Invoke-Reg([string]$Method, [hashtable]$Arguments) {
+    Invoke-CimMethod -CimSession $script:CimSession -Namespace 'root\default' -ClassName StdRegProv -MethodName $Method -Arguments $Arguments
+}
+function Get-RegStr($Hive, [string]$Key, [string]$Name) {
+    (Invoke-Reg GetStringValue @{ hDefKey = $Hive; sSubKeyName = $Key; sValueName = $Name }).sValue
+}
+function Get-RegDword($Hive, [string]$Key, [string]$Name) {
+    (Invoke-Reg GetDWORDValue @{ hDefKey = $Hive; sSubKeyName = $Key; sValueName = $Name }).uValue
+}
+function Get-RegKeys($Hive, [string]$Key) {
+    @((Invoke-Reg EnumKey @{ hDefKey = $Hive; sSubKeyName = $Key }).sNames | Where-Object { $_ })
+}
+
 # --------------------------------------------------------------- collect ---
 $cs   = Get-Cim Win32_ComputerSystem | Select-Object -First 1
 $os   = Get-Cim Win32_OperatingSystem | Select-Object -First 1
 $bios = Get-Cim Win32_BIOS | Select-Object -First 1
 $prod = Get-Cim Win32_ComputerSystemProduct | Select-Object -First 1
 $board = Get-Cim Win32_BaseBoard | Select-Object -First 1
+$HostName = if ($Remote -and $cs.Name) { [string]$cs.Name } else { $env:COMPUTERNAME }
 
 $machineId = Clean $prod.UUID
-if (-not $machineId -or $machineId -match '^(F|0|-)+$') { $machineId = "$env:COMPUTERNAME-$(Clean $bios.SerialNumber)" }
+if (-not $machineId -or $machineId -match '^(F|0|-)+$') { $machineId = "$HostName-$(Clean $bios.SerialNumber)" }
 
-$displayVersion = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').DisplayVersion
-if (-not $displayVersion) { $displayVersion = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ReleaseId }
-$ubr = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR
+if ($Remote) {
+    $cv = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $displayVersion = Get-RegStr $HKLM $cv 'DisplayVersion'
+    if (-not $displayVersion) { $displayVersion = Get-RegStr $HKLM $cv 'ReleaseId' }
+    $ubr = Get-RegDword $HKLM $cv 'UBR'
+} else {
+    $displayVersion = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').DisplayVersion
+    if (-not $displayVersion) { $displayVersion = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ReleaseId }
+    $ubr = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR
+}
 $osName = [string]$os.Caption
 # Windows 11 still reports 'Windows 10' in some places; fix using build number
 if ($osName -match 'Windows 10' -and [int]$os.BuildNumber -ge 22000) { $osName = $osName -replace 'Windows 10', 'Windows 11' }
@@ -147,13 +205,37 @@ $lastHotfix = Get-Cim Win32_QuickFixEngineering | Where-Object { $_.InstalledOn 
 $lastHotfixText = if ($lastHotfix) { "$($lastHotfix.HotFixID) ($(([datetime]$lastHotfix.InstalledOn).ToString('yyyy-MM-dd')))" } else { $null }
 
 # ------------------------------------------------------- installed software ---
+$seen = @{}
+if ($Remote) {
+    $uk = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+    $rk = @(@($HKLM, $uk), @($HKLM, 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'))
+    foreach ($sid in Get-RegKeys $HKU '') {
+        if ($sid -match '^S-1-5-21-[\d-]+$') { $rk += , @($HKU, "$sid\$uk") }
+    }
+    $software = foreach ($r in $rk) {
+        foreach ($sub in Get-RegKeys $r[0] $r[1]) {
+            $k = "$($r[1])\$sub"
+            $name = Get-RegStr $r[0] $k 'DisplayName'
+            if (-not $name) { continue }
+            if ((Get-RegDword $r[0] $k 'SystemComponent') -eq 1) { continue }
+            if (Get-RegStr $r[0] $k 'ParentKeyName') { continue }
+            if ((Get-RegStr $r[0] $k 'ReleaseType') -match 'Update|Hotfix') { continue }
+            $ver = Get-RegStr $r[0] $k 'DisplayVersion'
+            $key = "$name|$ver"
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = 1
+            $date = $null
+            if ((Get-RegStr $r[0] $k 'InstallDate') -match '^(\d{4})(\d{2})(\d{2})$') { $date = "$($Matches[1])-$($Matches[2])-$($Matches[3])" }
+            [ordered]@{ name = ([string]$name).Trim(); version = $ver; publisher = (Get-RegStr $r[0] $k 'Publisher'); install_date = $date }
+        }
+    }
+} else {
 $roots = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')
 # per-user installs (Chrome/Zoom/Teams often install per user) - loaded user hives
 foreach ($h in Get-ChildItem 'Registry::HKEY_USERS' | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' }) {
     $roots += "Registry::HKEY_USERS\$($h.PSChildName)\Software\Microsoft\Windows\CurrentVersion\Uninstall"
 }
-$seen = @{}
 $software = foreach ($root in $roots) {
     foreach ($k in Get-ChildItem $root -ErrorAction SilentlyContinue) {
         $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
@@ -166,11 +248,14 @@ $software = foreach ($root in $roots) {
         [ordered]@{ name = ([string]$p.DisplayName).Trim(); version = $p.DisplayVersion; publisher = $p.Publisher; install_date = $date }
     }
 }
+}
 
 $report = [ordered]@{
     agent_version = $AgentVersion
     machine_id    = $machineId
-    hostname      = $env:COMPUTERNAME
+    hostname      = $HostName
+    collection    = $(if ($Remote) { 'wmi' } else { 'agent' })
+    scanned_ip    = $(if ($Remote) { $ComputerName } else { $null })
     domain        = $cs.Domain
     logged_user   = $cs.UserName
     collected_at  = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')

@@ -79,6 +79,18 @@ Windows: Control Panel → Programs → NetInventory Agent → Uninstall · Linu
 
 ---
 
+## 3. ดึงข้อมูลจากหน้าเว็บโดยไม่ลง Agent (WMI)
+
+แท็บ “สแกน IP” → การ์ด “ดึง spec และ software ผ่าน WMI” ใส่ช่วง IP (`192.168.1.0/24`, `192.168.1.10-50` หรือหลาย IP คั่นด้วย comma) พร้อมชื่อผู้ใช้/รหัสผ่านที่เป็น admin ของเครื่องปลายทาง แล้วกด “ดึงข้อมูล” — ได้ข้อมูลชุดเดียวกับ Agent (เครื่องที่ได้มาจาก WMI จะมีป้าย `WMI` ในตาราง)
+
+เงื่อนไข:
+- Server ต้องรันบน **Windows** (`NetInventory-Server.exe`) เพราะใช้ WMI ของ Windows
+- บัญชีที่ใช้ต้องเป็น **admin ของเครื่องปลายทาง** — ในโดเมนใช้ Domain Admin หรือกลุ่มที่เป็น local admin ผ่าน GPO
+- เครื่องปลายทางต้องเปิด firewall ให้ WMI (ผ่าน GPO: *Windows Defender Firewall → Inbound Rules → Windows Management Instrumentation (WMI)* หรือคำสั่ง
+  `netsh advfirewall firewall set rule group="Windows Management Instrumentation (WMI)" new enable=yes`) หรือเปิด WinRM (`Enable-PSRemoting`)
+- เครื่องที่ **ไม่อยู่ในโดเมน** (workgroup) และใช้บัญชี local admin: ต้องตั้ง `LocalAccountTokenFilterPolicy=1` ที่เครื่องปลายทาง
+- รหัสผ่านไม่ถูกบันทึกลงดิสก์ ใช้เฉพาะรอบที่สแกน และข้อมูลเป็นภาพ ณ เวลาที่สแกน — ถ้าต้องการให้อัปเดตอัตโนมัติ ให้ลง Agent
+
 ## ข้อมูลที่เก็บ
 
 | หมวด | Windows | Linux |

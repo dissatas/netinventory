@@ -37,6 +37,7 @@ jobs:
         run: |
           pip install -r requirements.txt pyinstaller
           pyinstaller --onefile --name NetInventory-Server --add-data "static;static" `
+            --add-data "..\agent\windows\NetInventoryAgent.ps1;." `
             --collect-submodules uvicorn --hidden-import uvicorn.logging app.py
       - name: Package
         shell: pwsh

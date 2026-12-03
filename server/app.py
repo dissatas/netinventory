@@ -22,7 +22,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # ---------------------------------------------------------------- config ---
 if getattr(sys, "frozen", False):  # PyInstaller exe
@@ -201,6 +201,7 @@ def summarize(row: sqlite3.Row) -> dict[str, Any]:
         "disk_types": sorted({(d.get("media") or "?") for d in disks}),
         "gpu": ", ".join(g.get("name") or "" for g in r.get("gpu") or []),
         "software_count": len(r.get("software") or []),
+        "collection": r.get("collection") or "agent",
         "flags": health_flags(r, row["last_seen"]),
     }
 
@@ -222,6 +223,10 @@ async def receive_report(request: Request) -> dict[str, Any]:
     ip = client_ip if client_ip in reported_ips or not reported_ips else reported_ips[0]
     if client_ip in ("127.0.0.1", "::1") and reported_ips:
         ip = reported_ips[0]
+    if r.get("scanned_ip"):  # collected by the server's WMI scan: the IP we scanned is the truth
+        ip = str(r["scanned_ip"])
+        if ip not in reported_ips:
+            reported_ips.append(ip)
     mac = next((n.get("mac") for n in r.get("network") or [] if n.get("mac")), "")
     os_name = " ".join(x for x in [(r.get("os") or {}).get("name"), (r.get("os") or {}).get("version")] if x)
     software = r.get("software") or []
@@ -360,7 +365,8 @@ def export_csv() -> PlainTextResponse:
 @app.get("/api/settings", dependencies=[Depends(require_admin)])
 def settings(request: Request) -> dict[str, Any]:
     base = str(request.base_url).rstrip("/")
-    return {"version": VERSION, "server_url": base, "agent_token": CONFIG["agent_token"]}
+    return {"version": VERSION, "server_url": base, "agent_token": CONFIG["agent_token"],
+            "wmi_supported": wmi_supported()}
 
 
 # ---------------------------------------------------------- network scan ---
@@ -472,6 +478,121 @@ def scan_status() -> dict[str, Any]:
     return {"state": SCAN_STATE, "devices": devices}
 
 
+# ------------------------------------------------- agentless WMI scan ---
+# Runs the Windows agent script on THIS server with -ComputerName <ip>, which reads
+# hardware/software from the remote PC over WMI (DCOM, then WinRM) using admin
+# credentials typed in the web page. Credentials live only in memory for the scan.
+WMI_STATE: dict[str, Any] = {"running": False, "total": 0, "done": 0, "ok": 0, "results": [], "started": None}
+SERVER_PORT = int(os.environ.get("NETINV_PORT", "8080"))
+
+
+def agent_script() -> Path | None:
+    for p in (BASE_DIR / "NetInventoryAgent.ps1",
+              Path(getattr(sys, "_MEIPASS", BASE_DIR)) / "NetInventoryAgent.ps1",
+              BASE_DIR.parent / "agent" / "windows" / "NetInventoryAgent.ps1"):
+        if p.exists():
+            return p
+    return None
+
+
+def wmi_supported() -> bool:
+    return os.name == "nt" and agent_script() is not None
+
+
+class WmiScanRequest(BaseModel):
+    targets: str
+    username: str
+    password: str
+
+
+def parse_targets(text: str) -> list[str]:
+    ips: list[str] = []
+    for part in text.replace(",", " ").split():
+        if "-" in part and "/" not in part:  # 192.168.1.10-50
+            start, end = part.split("-", 1)
+            base = ipaddress.ip_address(start)
+            last = ipaddress.ip_address(end) if "." in end else ipaddress.ip_address(".".join(start.split(".")[:3] + [end]))
+            ips += [str(ipaddress.ip_address(i)) for i in range(int(base), int(last) + 1)]
+        else:
+            net = ipaddress.ip_network(part, strict=False)
+            ips += [str(h) for h in (net.hosts() if net.num_addresses > 2 else net)]
+    return list(dict.fromkeys(ips))
+
+
+async def _wmi_host(ip: str, user: str, password: str, sem: asyncio.Semaphore) -> None:
+    async with sem:
+        res = {"ip": ip, "status": "skip", "message": ""}
+        try:
+            if not (await _probe(ip, 135, 1.0) or await _probe(ip, 5985, 1.0)):
+                res["message"] = "ไม่พบเครื่อง Windows (พอร์ต 135/5985 ปิด)"
+                return
+            env = dict(os.environ, NETINV_REMOTE_USER=user, NETINV_REMOTE_PASS=password)
+            proc = await asyncio.create_subprocess_exec(
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(agent_script()), "-ComputerName", ip,
+                "-Server", f"http://127.0.0.1:{SERVER_PORT}", "-Token", CONFIG["agent_token"],
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), 300)
+            except asyncio.TimeoutError:
+                proc.kill()
+                res.update(status="error", message="หมดเวลา (เกิน 5 นาที)")
+                return
+            text = out.decode("utf-8", "replace").strip()
+            if proc.returncode == 0:
+                res.update(status="ok", message="ดึงข้อมูลสำเร็จ")
+            else:
+                msg = next((l for l in text.splitlines() if "ERROR" in l), text[-400:])
+                if "Access is denied" in msg or "0x80070005" in msg:
+                    msg = "สิทธิ์ไม่พอ (Access denied) – ใช้บัญชีที่เป็น admin ของเครื่องนั้น"
+                elif "RPC server is unavailable" in msg or "0x800706BA" in msg:
+                    msg = "firewall บล็อก WMI (RPC unavailable)"
+                res.update(status="error", message=msg)
+        except Exception as exc:  # noqa: BLE001
+            res.update(status="error", message=str(exc))
+        finally:
+            WMI_STATE["done"] += 1
+            if res["status"] == "ok":
+                WMI_STATE["ok"] += 1
+            WMI_STATE["results"].append(res)
+
+
+async def _run_wmi(ips: list[str], user: str, password: str) -> None:
+    sem = asyncio.Semaphore(8)
+    try:
+        await asyncio.gather(*(_wmi_host(ip, user, password, sem) for ip in ips))
+    finally:
+        WMI_STATE["running"] = False
+
+
+@app.post("/api/wmi-scan", dependencies=[Depends(require_admin)])
+async def start_wmi_scan(req: WmiScanRequest) -> dict[str, Any]:
+    if not wmi_supported():
+        raise HTTPException(400, "ต้องรัน server บน Windows (NetInventory-Server.exe) จึงจะดึงข้อมูลผ่าน WMI ได้")
+    if WMI_STATE["running"]:
+        raise HTTPException(409, "กำลังดึงข้อมูลอยู่")
+    try:
+        ips = parse_targets(req.targets)
+    except ValueError:
+        raise HTTPException(400, "รูปแบบ IP ไม่ถูกต้อง เช่น 192.168.1.0/24, 192.168.1.10-50 หรือ 192.168.1.5")
+    if not ips or len(ips) > 1024:
+        raise HTTPException(400, "ระบุได้ 1–1024 IP ต่อครั้ง")
+    if not req.username or not req.password:
+        raise HTTPException(400, "กรุณากรอกชื่อผู้ใช้และรหัสผ่าน")
+    WMI_STATE.update(running=True, total=len(ips), done=0, ok=0, results=[], started=now_iso())
+    asyncio.create_task(_run_wmi(ips, req.username, req.password))
+    return {k: v for k, v in WMI_STATE.items() if k != "results"}
+
+
+@app.get("/api/wmi-scan", dependencies=[Depends(require_admin)])
+def wmi_scan_status() -> dict[str, Any]:
+    out = dict(WMI_STATE)
+    out["results"] = sorted((r for r in WMI_STATE["results"] if r["status"] != "skip"), key=lambda r: _ip_key(r["ip"]))
+    out["skipped"] = sum(1 for r in WMI_STATE["results"] if r["status"] == "skip")
+    out["supported"] = wmi_supported()
+    return out
+
+
 @app.delete("/api/scan", dependencies=[Depends(require_admin)])
 def clear_scan() -> dict[str, bool]:
     with db() as c:
@@ -496,7 +617,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 def main() -> None:
     import uvicorn
     host = os.environ.get("NETINV_HOST", "0.0.0.0")
-    port = int(os.environ.get("NETINV_PORT", "8080"))
+    port = SERVER_PORT
     print("=" * 60)
     print(f" NetInventory server v{VERSION}")
     print(f" Dashboard : http://<IP ของเครื่องนี้>:{port}/")
