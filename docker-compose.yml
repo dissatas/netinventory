@@ -1,0 +1,13 @@
+services:
+  netinventory:
+    build: ./server
+    container_name: netinventory
+    restart: unless-stopped
+    # host network so the IP scan sees the real LAN (Linux hosts)
+    network_mode: host
+    environment:
+      NETINV_PORT: "8080"
+      # NETINV_ADMIN_PASSWORD: "change-me"
+      # NETINV_AGENT_TOKEN: "set-your-own-token"
+    volumes:
+      - ./data:/data

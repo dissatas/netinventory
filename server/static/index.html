@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetInventory</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">🖥️ NetInventory <small id="ver"></small></div>
+  <nav>
+    <button data-tab="machines" class="active">เครื่องในเครือข่าย</button>
+    <button data-tab="software">ค้นหา Software</button>
+    <button data-tab="scan">สแกน IP</button>
+    <button data-tab="install">ติดตั้ง Agent</button>
+  </nav>
+</header>
+
+<main>
+  <!-- machines -->
+  <section id="tab-machines" class="tab active">
+    <div class="stats" id="stats"></div>
+    <div class="toolbar">
+      <input id="q" type="search" placeholder="ค้นหา IP, ชื่อเครื่อง, ผู้ใช้, CPU, รุ่น…">
+      <select id="filter">
+        <option value="">ทั้งหมด</option>
+        <option value="warn">มีคำเตือน</option>
+        <option value="stale">ไม่รายงานเกิน 7 วัน</option>
+        <option value="nossd">ไม่มี SSD</option>
+        <option value="lowram">RAM &lt; 8 GB</option>
+      </select>
+      <a class="btn" href="/api/export.csv">⬇ Export CSV (Excel)</a>
+      <button class="btn" id="reload">↻ รีเฟรช</button>
+    </div>
+    <div class="tablewrap">
+      <table id="machines">
+        <thead><tr>
+          <th data-k="ip">IP</th><th data-k="hostname">ชื่อเครื่อง</th><th data-k="logged_user">ผู้ใช้</th>
+          <th data-k="os">ระบบปฏิบัติการ</th><th data-k="cpu">CPU</th><th data-k="ram_gb">RAM</th>
+          <th data-k="disk_total_gb">ดิสก์</th><th data-k="software_count">Software</th>
+          <th data-k="last_seen">รายงานล่าสุด</th><th>สภาพ</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="empty" id="noMachines" hidden>ยังไม่มีเครื่องรายงานเข้ามา ไปที่แท็บ “ติดตั้ง Agent” เพื่อเริ่มต้น</p>
+    </div>
+  </section>
+
+  <!-- software -->
+  <section id="tab-software" class="tab">
+    <div class="toolbar">
+      <input id="swq" type="search" placeholder="ชื่อโปรแกรมหรือผู้ผลิต เช่น Office, Chrome, AnyDesk">
+      <button class="btn primary" id="swgo">ค้นหา</button>
+    </div>
+    <div class="tablewrap">
+      <table id="swtable">
+        <thead><tr><th>โปรแกรม</th><th>เวอร์ชัน</th><th>ผู้ผลิต</th><th>จำนวนเครื่อง</th><th>เครื่อง</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- scan -->
+  <section id="tab-scan" class="tab">
+    <div class="card">
+      <h3>สแกนหาอุปกรณ์ในช่วง IP</h3>
+      <p class="muted">ค้นหาทุกอุปกรณ์ที่ออนไลน์ในช่วง IP (ping + ตรวจพอร์ต) แล้วเทียบว่าเครื่องไหนติดตั้ง Agent แล้ว
+        เครื่องที่ยังไม่มี Agent จะยังไม่มีรายละเอียด spec / software</p>
+      <div class="toolbar">
+        <input id="cidr" placeholder="เช่น 192.168.1.0/24 หรือ 10.0.0.0/22">
+        <button class="btn primary" id="scanGo">เริ่มสแกน</button>
+        <button class="btn" id="scanClear">ล้างผล</button>
+      </div>
+      <div id="scanProgress"></div>
+    </div>
+    <div class="tablewrap">
+      <table id="scantable">
+        <thead><tr><th>IP</th><th>ชื่อ (DNS)</th><th>ชนิดที่คาดว่าเป็น</th><th>พอร์ตที่เปิด</th><th>Agent</th><th>พบล่าสุด</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- install -->
+  <section id="tab-install" class="tab">
+    <div class="card">
+      <h3>ข้อมูลสำหรับติดตั้ง Agent</h3>
+      <table class="kv">
+        <tr><th>Server URL</th><td><code id="srvUrl"></code></td></tr>
+        <tr><th>Agent Token</th><td><code id="srvToken"></code></td></tr>
+      </table>
+      <p class="muted">ถ้า Server URL ด้านบนเป็น localhost ให้เปลี่ยนเป็น IP จริงของเครื่อง server เช่น http://192.168.1.10:8080</p>
+    </div>
+    <div class="card">
+      <h3>Windows — ติดตั้งทีละเครื่อง</h3>
+      <ol>
+        <li>ดาวน์โหลด <b>NetInventoryAgent-Setup.exe</b> จากหน้า Releases ของ GitHub repo</li>
+        <li>ดับเบิลคลิก แล้วกรอก Server URL และ Agent Token ตามด้านบน</li>
+        <li>Agent จะส่งข้อมูลทันที และส่งซ้ำทุก 4 ชั่วโมง + ทุกครั้งที่เปิดเครื่อง</li>
+      </ol>
+      <h3>Windows — ติดตั้งแบบเงียบ (GPO / PDQ / สคริปต์)</h3>
+      <pre id="silentCmd"></pre>
+      <h3>Linux</h3>
+      <pre id="linuxCmd"></pre>
+    </div>
+  </section>
+</main>
+
+<!-- detail drawer -->
+<div id="drawer" hidden>
+  <div class="drawer-bg"></div>
+  <aside>
+    <button class="close" id="drawerClose">✕</button>
+    <div id="detail"></div>
+  </aside>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

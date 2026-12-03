@@ -1,0 +1,84 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-agent-e2e:
+    name: Windows agent -> server (end-to-end)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r server/requirements.txt
+      - name: Start server
+        shell: pwsh
+        run: |
+          $env:NETINV_DATA_DIR = "$env:RUNNER_TEMP\netinv"
+          $env:NETINV_ADMIN_PASSWORD = "ci-pass"
+          $env:NETINV_AGENT_TOKEN = "ci-token"
+          Start-Process python -ArgumentList "server/app.py" -WindowStyle Hidden
+          foreach ($i in 1..30) { try { Invoke-RestMethod http://127.0.0.1:8080/healthz; break } catch { Start-Sleep 1 } }
+      - name: Run agent with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File agent\windows\NetInventoryAgent.ps1 -Server http://127.0.0.1:8080 -Token ci-token -OutFile report.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install via install.ps1 (scheduled task) and uninstall
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File agent\windows\install.ps1 -Server http://127.0.0.1:8080 -Token ci-token
+          Get-ScheduledTask -TaskName 'NetInventory Agent' | Format-List TaskName, State
+          powershell -NoProfile -ExecutionPolicy Bypass -File agent\windows\uninstall.ps1
+      - name: Verify server received a complete report
+        shell: pwsh
+        run: |
+          $cred = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("admin:ci-pass"))
+          $m = Invoke-RestMethod http://127.0.0.1:8080/api/machines -Headers @{ Authorization = "Basic $cred" }
+          $m | ConvertTo-Json -Depth 4
+          if ($m.Count -lt 1) { throw "no machine registered" }
+          $d = Invoke-RestMethod "http://127.0.0.1:8080/api/machines/$($m[0].machine_id)" -Headers @{ Authorization = "Basic $cred" }
+          $r = $d.report
+          "CPU: $($r.cpu[0].name)  RAM: $($r.memory.total_gb)  Disks: $($r.disks.Count)  Software: $($r.software.Count)"
+          if (-not $r.cpu[0].name) { throw "missing CPU" }
+          if (-not $r.memory.total_gb) { throw "missing RAM" }
+          if ($r.disks.Count -lt 1) { throw "missing disks" }
+          if ($r.software.Count -lt 5) { throw "software list too short" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sample-windows-report
+          path: report.json
+
+  linux-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -r server/requirements.txt
+      - run: |
+          NETINV_DATA_DIR=/tmp/nid NETINV_ADMIN_PASSWORD=p NETINV_AGENT_TOKEN=t python server/app.py &
+          sleep 4
+          python3 agent/linux/netinventory-agent.py --server http://127.0.0.1:8080 --token t
+          curl -sf -u admin:p http://127.0.0.1:8080/api/machines | python3 -c "import json,sys; m=json.load(sys.stdin); print(m); assert m and m[0]['software_count']>10"
+
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.0.0-ci agent\windows\installer.iss
+      - name: Silent install test
+        shell: pwsh
+        run: |
+          $p = Start-Process agent\windows\Output\NetInventoryAgent-Setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/SERVER=http://127.0.0.1:9','/TOKEN=x','/LOG=setup.log' -Wait -PassThru
+          Get-Content setup.log -Tail 20
+          if ($p.ExitCode -ne 0) { throw "setup exit $($p.ExitCode)" }
+          Get-ScheduledTask -TaskName 'NetInventory Agent'
+          Get-Content "$env:ProgramData\NetInventory\config.json"

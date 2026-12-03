@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+server/data/
+data/
+build/
+dist/
+*.spec
+agent/windows/Output/
