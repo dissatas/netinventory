@@ -74,6 +74,24 @@
       </div>
       <div id="scanProgress"></div>
     </div>
+    <div class="card" id="wmiCard">
+      <h3>ดึง spec และ software ผ่าน WMI (ไม่ต้องลง Agent)</h3>
+      <p class="muted">ใช้บัญชีที่เป็น admin ของเครื่องปลายทาง (เช่น Domain Admin) ใช้ได้กับเครื่อง Windows ที่เปิด WMI ใน firewall
+        รหัสผ่านไม่ถูกบันทึก ใช้เฉพาะรอบนี้ · ข้อมูลเป็นภาพ ณ เวลาที่สแกน ถ้าต้องการให้อัปเดตเองตลอด ให้ลง Agent</p>
+      <p class="badge b-warn" id="wmiUnsupported" hidden>ฟีเจอร์นี้ต้องรัน server บน Windows (NetInventory-Server.exe)</p>
+      <div class="toolbar">
+        <input id="wmiTargets" placeholder="IP เช่น 192.168.1.0/24, 192.168.1.10-50, 192.168.1.5">
+      </div>
+      <div class="toolbar">
+        <input id="wmiUser" placeholder="ชื่อผู้ใช้ เช่น COMPANY\administrator" autocomplete="off">
+        <input id="wmiPass" type="password" placeholder="รหัสผ่าน" autocomplete="new-password">
+        <button class="btn primary" id="wmiGo">ดึงข้อมูล</button>
+      </div>
+      <div id="wmiProgress"></div>
+      <div class="tablewrap" id="wmiResultWrap" hidden>
+        <table id="wmitable"><thead><tr><th>IP</th><th>ผล</th><th>รายละเอียด</th></tr></thead><tbody></tbody></table>
+      </div>
+    </div>
     <div class="tablewrap">
       <table id="scantable">
         <thead><tr><th>IP</th><th>ชื่อ (DNS)</th><th>ชนิดที่คาดว่าเป็น</th><th>พอร์ตที่เปิด</th><th>Agent</th><th>พบล่าสุด</th></tr></thead>

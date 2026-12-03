@@ -24,7 +24,7 @@ document.querySelectorAll("nav button").forEach((b) =>
   b.addEventListener("click", () => {
     document.querySelectorAll("nav button").forEach((x) => x.classList.toggle("active", x === b));
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.id === "tab-" + b.dataset.tab));
-    if (b.dataset.tab === "scan") loadScan();
+    if (b.dataset.tab === "scan") { loadScan(); loadWmi(); }
     if (b.dataset.tab === "software" && !$("#swtable tbody").children.length) loadSoftware();
   })
 );
@@ -80,7 +80,7 @@ function renderMachines() {
       <td>${esc(m.cpu)}<div class="muted">${m.cpu_cores ? m.cpu_cores + " cores" : ""}</div></td>
       <td>${gb(m.ram_gb)}</td>
       <td>${gb(m.disk_total_gb)}<div class="muted">${esc(m.disk_types.join("/"))} · ว่าง ${gb(m.disk_free_gb)}</div></td>
-      <td>${m.software_count}</td>
+      <td>${m.software_count}${m.collection === "wmi" ? ` <span class="badge b-warn" title="ข้อมูลจากการสแกน WMI ไม่มี Agent">WMI</span>` : ""}</td>
       <td title="${esc(fmtDate(m.last_seen))}">${ago(m.last_seen)}</td>
       <td>${badges(m.flags)}</td>
     </tr>`).join("");
@@ -212,6 +212,33 @@ $("#scanGo").addEventListener("click", async () => {
 });
 $("#scanClear").addEventListener("click", async () => { await api("/api/scan", { method: "DELETE" }); loadScan(); });
 try { $("#cidr").value = localStorage.getItem("cidr") || ""; } catch {}
+
+/* ---------- agentless WMI scan ---------- */
+let wmiTimer = null;
+async function loadWmi() {
+  const d = await api("/api/wmi-scan");
+  $("#wmiUnsupported").hidden = d.supported;
+  $("#wmiGo").disabled = !d.supported || d.running;
+  if (!d.started) return;
+  $("#wmiProgress").innerHTML = (d.running
+    ? `<p>กำลังดึงข้อมูล ${d.done}/${d.total} IP · สำเร็จ ${d.ok} เครื่อง</p><div class="bar"><div style="width:${(d.done / d.total) * 100}%"></div></div>`
+    : `<p class="muted">เสร็จแล้ว: ดึงข้อมูลสำเร็จ ${d.ok} เครื่อง · ไม่พบ Windows ${d.skipped} IP · ผิดพลาด ${d.results.length - d.ok}</p>`);
+  $("#wmiResultWrap").hidden = !d.results.length;
+  $("#wmitable tbody").innerHTML = d.results.map((r) => `<tr><td class="mono">${esc(r.ip)}</td>
+    <td><span class="badge b-${r.status === "ok" ? "ok" : "bad"}">${r.status === "ok" ? "สำเร็จ" : "ไม่สำเร็จ"}</span></td>
+    <td>${esc(r.message)}</td></tr>`).join("");
+  clearTimeout(wmiTimer);
+  if (d.running) wmiTimer = setTimeout(loadWmi, 2000);
+  else loadMachines();
+}
+$("#wmiGo").addEventListener("click", async () => {
+  const body = { targets: $("#wmiTargets").value || $("#cidr").value, username: $("#wmiUser").value, password: $("#wmiPass").value };
+  try {
+    await api("/api/wmi-scan", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    $("#wmiPass").value = "";
+    loadWmi();
+  } catch (e) { alert(e.message); }
+});
 
 /* ---------- settings ---------- */
 async function loadSettings() {

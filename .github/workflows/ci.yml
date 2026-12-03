@@ -55,6 +55,54 @@ jobs:
           name: sample-windows-report
           path: report.json
 
+  server-exe-wmi-e2e:
+    name: Server exe + agentless WMI scan (end-to-end)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build server exe (same as release)
+        shell: pwsh
+        working-directory: server
+        run: |
+          pip install -r requirements.txt pyinstaller
+          pyinstaller --onefile --name NetInventory-Server --add-data "static;static" `
+            --add-data "..\agent\windows\NetInventoryAgent.ps1;." `
+            --collect-submodules uvicorn --hidden-import uvicorn.logging app.py
+      - name: Prepare a local admin account and WinRM (stands in for a remote PC)
+        shell: pwsh
+        run: |
+          $pw = ConvertTo-SecureString 'Ci-Passw0rd!x' -AsPlainText -Force
+          New-LocalUser -Name netinvci -Password $pw -PasswordNeverExpires | Out-Null
+          Add-LocalGroupMember -Group Administrators -Member netinvci
+          Enable-PSRemoting -Force -SkipNetworkProfileCheck | Out-Null
+          Set-Item WSMan:\localhost\Client\TrustedHosts -Value '*' -Force
+      - name: Start server exe
+        shell: pwsh
+        run: |
+          $env:NETINV_DATA_DIR = "$env:RUNNER_TEMP\netinv"
+          $env:NETINV_ADMIN_PASSWORD = "ci-pass"
+          Start-Process server\dist\NetInventory-Server.exe -WindowStyle Hidden
+          foreach ($i in 1..60) { try { Invoke-RestMethod http://127.0.0.1:8080/healthz; break } catch { Start-Sleep 1 } }
+      - name: Run WMI scan from the web API
+        shell: pwsh
+        run: |
+          $h = @{ Authorization = "Basic " + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("admin:ci-pass")) }
+          $body = @{ targets = "127.0.0.1"; username = "$env:COMPUTERNAME\netinvci"; password = 'Ci-Passw0rd!x' } | ConvertTo-Json
+          Invoke-RestMethod http://127.0.0.1:8080/api/wmi-scan -Method Post -Headers $h -Body $body -ContentType 'application/json'
+          do { Start-Sleep 5; $s = Invoke-RestMethod http://127.0.0.1:8080/api/wmi-scan -Headers $h } while ($s.running)
+          $s | ConvertTo-Json -Depth 4
+          if ($s.ok -lt 1) { throw "WMI scan failed" }
+          $m = Invoke-RestMethod http://127.0.0.1:8080/api/machines -Headers $h
+          $d = Invoke-RestMethod "http://127.0.0.1:8080/api/machines/$($m[0].machine_id)" -Headers $h
+          $r = $d.report
+          "IP: $($d.summary.ip)  via: $($r.collection)  OS: $($r.os.name) $($r.os.version)  CPU: $($r.cpu[0].name)  RAM: $($r.memory.total_gb)  Disks: $($r.disks.Count)  Software: $($r.software.Count)"
+          if ($r.collection -ne 'wmi') { throw "not collected via wmi" }
+          if (-not $r.cpu[0].name -or $r.disks.Count -lt 1) { throw "missing hardware" }
+          if ($r.software.Count -lt 5) { throw "software list too short" }
+
   linux-agent:
     runs-on: ubuntu-latest
     steps:
