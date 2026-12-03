@@ -32,6 +32,7 @@ jobs:
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File agent\windows\install.ps1 -Server http://127.0.0.1:8080 -Token ci-token
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-ScheduledTask -TaskName 'NetInventory Agent' | Format-List TaskName, State
           powershell -NoProfile -ExecutionPolicy Bypass -File agent\windows\uninstall.ps1
       - name: Verify server received a complete report
